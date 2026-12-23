@@ -1,4 +1,4 @@
-"use strict";
+import { Engine } from "./engine/client.js";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -18,7 +18,9 @@ const MEASURE_LABEL = {
 
 const state = {
   meta: null, items: [], selected: null, profile: "adult", view: "details", hover: null,
-  common: null, // result of /api/compare for the current set
+  common: null, // scores on the ratios shared by the current set of images
+  engine: null, // the analysis worker; see engine/
+  modelsReady: false, modelsText: "Loading the analysis models…",
   nextId: 1,
 };
 
@@ -39,50 +41,48 @@ async function init() {
   window.addEventListener("paste", (e) => addFiles(e.clipboardData.files));
   window.addEventListener("resize", drawCanvas);
 
-  await loadMeta();
+  try {
+    const response = await fetch("data/spec.json", { cache: "no-cache" });
+    if (!response.ok) throw new Error(response.status);
+    state.meta = await response.json();
+  } catch {
+    setModelsStatus("The page could not load its data. Reload to try again.", true);
+    return;
+  }
+  for (const p of state.meta.profiles) $("profile").add(new Option(p.label, p.id));
+  $("profile").value = state.profile = state.meta.default_profile;
+  startEngine();
   render();
 }
 
-const OFFLINE_TEXT = "The Proportions server is not running, so the image could not be sent for analysis. Start it with “uv run proportions”; the image is analysed automatically as soon as the server is back.";
-
-let metaTimer = null;
-function scheduleMeta(ms) {
-  if (metaTimer === null) metaTimer = setTimeout(() => { metaTimer = null; loadMeta(); }, ms);
-}
-
-function serverDown() {
-  $("engine").textContent = "Server not running"; $("engine").className = "engine err";
-  scheduleMeta(2000);
-}
-
-async function loadMeta() {
-  try {
-    state.meta = await (await fetch("/api/meta")).json();
-  } catch {
-    serverDown();
-    return;
-  }
-  // The server is (back) up: retry images that could not be sent.
-  const unsent = state.items.filter((it) => it.offline);
-  if (unsent.length) {
-    for (const it of unsent) { it.status = "pending"; it.error = null; it.offline = false; }
-    render();
-    pump();
-  }
-  const sel = $("profile");
-  if (!sel.options.length) {
-    for (const p of state.meta.profiles) sel.add(new Option(`${p.label}`, p.id));
-    sel.value = state.profile = state.meta.default_profile;
-  }
-  const m = state.meta.models;
+function setModelsStatus(text, isError = false, detail = "") {
+  state.modelsText = text;
   const el = $("engine");
-  if (m.error) { el.textContent = "Models failed to load"; el.title = m.error; el.className = "engine err"; }
-  else if (!m.ready) { el.textContent = "Loading models…"; el.className = "engine"; scheduleMeta(1000); }
-  else { el.textContent = m.device === "cuda" ? "Running on GPU" : "Running on CPU"; el.className = "engine"; }
+  el.textContent = text; el.title = detail; el.className = isError ? "engine err" : "engine";
+  // Images waiting for the models show the same message.
+  if (state.items.some((it) => it.status === "pending" || it.status === "running")) { renderList(); if (state.view === "details") renderPanel(); }
+}
+
+// The models are downloaded on the first visit and kept by the browser.
+function startEngine() {
+  const megabytes = (n) => Math.round(n / 1e6);
+  const backend = new URLSearchParams(location.search).get("backend"); // ?backend=wasm or webgpu forces one
+  setModelsStatus(state.modelsText);
+  state.engine = new Engine({
+    backend,
+    onStatus: (s) => setModelsStatus(s.stage === "download"
+      ? `Downloading models (first visit only): ${megabytes(s.loaded)} of ${megabytes(s.total)} MB`
+      : "Preparing the models…"),
+  });
+  state.engine.ready.then(
+    (info) => { state.modelsReady = true; setModelsStatus(info.backend === "webgpu" ? "Running in your browser (GPU)" : "Running in your browser (CPU)"); },
+    (err) => setModelsStatus("The models could not be loaded", true, err.message),
+  );
 }
 
 // ---------------------------------------------------------------- analysis
 function addFiles(fileList) {
+  if (!state.engine) return;
   const files = [...fileList].filter((f) => f.type.startsWith("image/"));
   if (!files.length) return;
   for (const file of files) {
@@ -103,21 +103,10 @@ async function pump() {
     it.status = "running";
     renderList();
     try {
-      const body = new FormData();
-      body.append("file", it.file, it.name);
-      let res;
-      try {
-        res = await fetch("/api/analyze", { method: "POST", body });
-      } catch {
-        // fetch only rejects when the server cannot be reached at all.
-        throw Object.assign(new Error(OFFLINE_TEXT), { offline: true });
-      }
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.detail || `Analysis failed (${res.status})`);
-      it.result = json; it.status = "done";
+      it.result = await state.engine.analyze(it.file);
+      it.status = "done";
     } catch (err) {
-      it.error = err.message || String(err); it.status = "error"; it.offline = Boolean(err.offline);
-      if (it.offline) serverDown();
+      it.error = err.message || String(err); it.status = "error";
     }
     render();
   }
@@ -136,14 +125,8 @@ async function refreshCommon() {
   state.common = null;
   if (done.length >= 2) {
     try {
-      const res = await fetch("/api/compare", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items: done.map((it) => person(it).ratios) }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        state.common = { ids: json.common, byItem: new Map(done.map((it, i) => [it.id, json.results[i]])) };
-      }
+      const shared = await state.engine.compare(done.map((it) => person(it).ratios));
+      state.common = { ids: shared.common, byItem: new Map(done.map((it, i) => [it.id, shared.results[i]])) };
     } catch { /* comparison falls back to individual scores */ }
   }
   if (state.view === "compare") renderCompare();
@@ -170,9 +153,10 @@ function chip(verdict, text) {
 }
 
 function itemSummary(it) {
+  if (!state.modelsReady && (it.status === "pending" || it.status === "running")) return `<span class="sub">Waiting for the models…</span>`;
   if (it.status === "pending") return `<span class="sub">Waiting…</span>`;
   if (it.status === "running") return `<span class="sub">Analysing…</span>`;
-  if (it.status === "error") return `<span class="sub error">${esc(it.offline ? "Server not running" : it.error)}</span>`;
+  if (it.status === "error") return `<span class="sub error">${esc(it.error)}</span>`;
   if (!it.result.person_detected) return chip("none", "No person found");
   const pr = profileOf(it);
   if (!pr || pr.score === null) return chip("none", "Too little visible");
@@ -211,7 +195,10 @@ function finding(def, value, ref) {
 function renderPanel() {
   const it = state.items.find((x) => x.id === state.selected);
   const panel = $("panel");
-  if (!it || it.status === "pending" || it.status === "running") { panel.innerHTML = `<div class="placeholder">Analysing…</div>`; return; }
+  if (!it || it.status === "pending" || it.status === "running") {
+    panel.innerHTML = `<div class="placeholder">${esc(state.modelsReady ? "Analysing…" : state.modelsText)}</div>`;
+    return;
+  }
   if (it.status === "error") { panel.innerHTML = `<div class="card error">${esc(it.error)}</div>`; return; }
   const res = it.result;
   if (!res.person_detected) {

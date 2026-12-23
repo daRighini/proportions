@@ -46,6 +46,31 @@ class PersonPose:
     h26_score: np.ndarray  # (26,)
 
 
+def detections_to_boxes(dets: np.ndarray, ratio: float, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+    """Detector output rows (x1, y1, x2, y2, score) to boxes in image
+    coordinates and scores, highest score first."""
+    dets = np.asarray(dets, dtype=np.float32)
+    dets = dets.reshape(-1, dets.shape[-1])
+    if dets.shape[-1] != 5:
+        raise RuntimeError(f"unexpected detector output shape {dets.shape}")
+    boxes, scores = dets[:, :4] / ratio, dets[:, 4]
+    boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, width - 1)
+    boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, height - 1)
+    order = np.argsort(-scores)
+    return boxes[order], scores[order]
+
+
+def select_persons(
+    boxes: np.ndarray, scores: np.ndarray, score_threshold: float, max_persons: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Confident detections, largest person first."""
+    keep = scores >= score_threshold
+    boxes, scores = boxes[keep], scores[keep]
+    area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    order = np.argsort(-area, kind="stable")[:max_persons]
+    return boxes[order], scores[order]
+
+
 class PoseEstimator:
     """Loads the models once and runs them on BGR images."""
 
@@ -85,15 +110,7 @@ class PoseEstimator:
         """Return person boxes (n, 4) and scores (n,), highest score first."""
         inp, ratio = self._det.preprocess(image)
         dets = self._det.inference(inp)[0]
-        dets = np.asarray(dets, dtype=np.float32).reshape(-1, dets.shape[-1])
-        if dets.shape[-1] != 5:
-            raise RuntimeError(f"unexpected detector output shape {dets.shape}")
-        boxes, scores = dets[:, :4] / ratio, dets[:, 4]
-        h, w = image.shape[:2]
-        boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, w - 1)
-        boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, h - 1)
-        order = np.argsort(-scores)
-        return boxes[order], scores[order]
+        return detections_to_boxes(dets, ratio, image.shape[1], image.shape[0])
 
     def estimate(
         self,
@@ -104,13 +121,7 @@ class PoseEstimator:
         """Detect people and estimate keypoints, largest person first."""
         with self._lock:
             boxes, scores = self.detect(image)
-        keep = scores >= score_threshold
-        boxes, scores = boxes[keep], scores[keep]
-        if len(boxes) == 0:
-            return []
-        area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-        order = np.argsort(-area)[:max_persons]
-        return self.estimate_boxes(image, boxes[order], scores[order])
+        return self.estimate_boxes(image, *select_persons(boxes, scores, score_threshold, max_persons))
 
     def estimate_boxes(self, image: np.ndarray, boxes: np.ndarray, scores: np.ndarray) -> list[PersonPose]:
         """Estimate keypoints for the given person boxes."""

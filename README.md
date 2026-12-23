@@ -1,14 +1,15 @@
 # Proportions
 
-A local web app that checks the body proportions of people in images. It was
-built to spot AI-generated people whose proportions look unnatural: heads too
-small or large for the body, over-long legs or arms, stretched images.
+A web app that checks the body proportions of people in images. It was built
+to spot AI-generated people whose proportions look unnatural: heads too small
+or large for the body, over-long legs or arms, stretched images.
 
 For each image it detects whether a person is present, measures the body from
 pose keypoints, compares a set of ratios with what real photographs show, and
 gives a 0-100 score. Several images can be loaded and ranked against each other.
 
-Everything runs on your machine. Images are sent only to the local server.
+The analysis runs in the visitor's browser. Images never leave their device,
+and the server only hands out files.
 
 ## Quick start
 
@@ -19,20 +20,58 @@ uv sync
 uv run proportions          # then open http://127.0.0.1:8000
 ```
 
-The first start downloads the pose models (about 700 MB, into `~/.cache/rtmlib`).
-On Linux with an NVIDIA GPU, inference runs on the GPU (about 0.1 s per image);
-otherwise it falls back to the CPU (2-3 s per image). The page header shows
-which is in use. On Linux the environment includes the CUDA runtime libraries
-(about 2 GB).
+The first start downloads the pose models (670 MB, into `~/.cache/rtmlib`) and
+the browser runtime (30 MB, into `~/.cache/proportions`).
 
-Options: `uv run proportions --host 0.0.0.0 --port 9000`. Set
-`PROPORTIONS_DEVICE=cpu` to force CPU inference.
+The first time the page is opened, the browser downloads the models from the
+server and stores them; the header shows the progress. Later visits are ready
+in a few seconds. The header then shows where the analysis runs:
+
+- **GPU**: the browser supports WebGPU (current Chrome and Edge). About 1 s per
+  image on a laptop.
+- **CPU**: WebAssembly fallback for other browsers. About 2 s per image with
+  several threads, about 3 s per person with one.
+
+Adding `?backend=wasm` to the address forces the CPU fallback, which helps if a
+graphics driver gives trouble. Options: `uv run proportions --host 0.0.0.0 --port 9000`.
+
+## Hosting
+
+The app is a static site, so any web server can host it; no Python is needed
+on the server.
+
+```sh
+uv run proportions export site/                       # 700 MB, including the models
+rsync -a --delete site/ user@server:/var/www/proportions/
+```
+
+Example [Caddy](https://caddyserver.com) configuration, which also obtains the
+HTTPS certificate:
+
+```
+proportions.example.com {
+    root * /var/www/proportions
+    file_server
+    header {
+        Cross-Origin-Opener-Policy same-origin
+        Cross-Origin-Embedder-Policy require-corp
+    }
+}
+```
+
+- **HTTPS is required.** Without it browsers disable WebGPU and model storage.
+- **The two headers** let the CPU fallback use several threads. The site works
+  without them, more slowly on browsers without WebGPU.
+- **Every new visitor downloads 670 MB once.** The server needs disk space and
+  bandwidth, but almost no CPU or memory.
+- **Updating:** export and copy again. If the models changed, browsers fetch
+  the new ones automatically.
 
 ## Using the app
 
 - **Add images** with the button, by dropping files on the page, or by pasting.
-  The page needs the server to be running: if it is stopped, the header shows
-  "Server not running" and images are analysed automatically once it is back.
+  Images added while the models are still loading are analysed as soon as they
+  are ready.
 - **Details** shows the detected skeleton, a verdict and score, and each ratio
   with its typical range. Hover a ratio to see on the image what is measured
   (numerator in cyan, denominator in orange). If several people are in the
@@ -82,7 +121,8 @@ within the image plane does not change them.
 1. **Detection and keypoints.** A person detector (YOLOX) finds people. Two
    pose models run on each: RTMPose Halpe26 for body joints and the top of the
    head, and RTMW3D whole-body for the chin, face width, fingers and a depth
-   estimate. A body joint must be confirmed by both.
+   estimate. A body joint must be confirmed by both. In the browser the models
+   run with onnxruntime-web inside a Web Worker.
 2. **Reference ranges come from real photographs, not textbooks.** Pose
    keypoints sit at joint centres, not at the bony landmarks used in
    anthropometry, so textbook proportions do not apply directly: adults measure
@@ -138,7 +178,20 @@ distorted in a controlled way. "Flagged" is Unusual or Atypical; undistorted,
 | Image stretched vertically x1.25 | 21% | 79% |
 | Image squashed vertically x0.8 | 42% | 83% |
 
+**Browser versus Python.** The analysis exists twice: in Python (used for
+calibration and for the numbers above) and in JavaScript (what the page runs).
+On 58 photographs with 108 detected people, the browser (WebGPU) and Python
+(CPU) gave the same measurements, notes and verdict for every person; 58 of 60
+scores were identical and two differed by one point. At keypoint level the
+browser matches Python on 98.6% of keypoints exactly, the rest differing by one
+step of the model's coordinate grid. For comparison, Python on a GPU and Python
+on a CPU agree exactly on 88%.
+
 ## Limitations
+
+- **Large first download and a recent browser.** Each visitor downloads 670 MB
+  once. It was tested in Chromium (WebGPU and WebAssembly); other browsers and
+  phones are untested.
 
 - **Only large deviations are detectable.** Real photos already vary by 6-12%
   in these ratios because of anatomy, camera angle and lens. A distortion has
@@ -174,14 +227,36 @@ distorted in a controlled way. "Flagged" is Unusual or Atypical; undistorted,
 - Hip joint centre from pelvis width: Hara et al. 2016.
 - Models: [rtmlib](https://github.com/Tau-J/rtmlib) (Apache-2.0) with YOLOX,
   RTMPose and RTMW3D weights. Some weights were trained on datasets with
-  non-commercial terms (for example COCO-WholeBody); check those terms before
-  any commercial use.
+  non-commercial terms (for example COCO-WholeBody). A hosted site hands these
+  weights to every visitor, so check those terms before hosting it publicly or
+  using it commercially.
+- Browser runtime: [onnxruntime-web](https://www.npmjs.com/package/onnxruntime-web)
+  (MIT), downloaded at a pinned version and checked against a checksum.
 
 ## Development
 
 ```sh
-uv run pytest                               # unit and API tests
+uv run pytest                               # Python tests
+node --test tests/js/                       # JavaScript tests (Node 18 or later, no packages needed)
 ```
+
+The JavaScript engine must give the same results as the Python package. Both
+are tested against `tests/fixtures/parity.json`, which holds inputs and the
+results Python computes. After changing the analysis in Python, regenerate it
+and make the JavaScript tests pass again:
+
+```sh
+uv run python scripts/build_parity_fixture.py
+```
+
+Constants, ratio definitions and reference ranges are not duplicated: the
+browser reads them from `data/spec.json` and `data/reference.json`, which are
+produced from the Python package.
+
+The server also offers the Python analysis over HTTP (`POST /api/analyze` with
+an image as form field `file`). The page does not use it; it is there for
+scripting and for comparing the two implementations. It runs on an NVIDIA GPU
+when one is available (`PROPORTIONS_DEVICE=cpu` forces the CPU).
 
 To rebuild the reference ranges (downloads about 750 MB into `.cache/`, which
 is not part of the repository):
@@ -194,7 +269,12 @@ uv run python scripts/calibrate.py                # reference    -> data/referen
 uv run python scripts/evaluate.py                 # the accuracy tables above
 ```
 
-Layout: `src/proportions/pose.py` (models), `measure.py` (landmarks and
-lengths), `ratios.py` (ratio definitions), `reference.py` and `scoring.py`
-(comparison with real photos), `analyze.py` (image to result), `server.py` and
-`static/` (web app).
+Layout:
+
+- `src/proportions/static/`: the page, and `engine/` with the browser analysis
+  (`vision.js` image and tensor steps, `pipeline.js` detection and pose,
+  `measure.js`, `scoring.js`, `analyze.js`, `models.js` model download and
+  storage, `worker.js`).
+- `src/proportions/`: the Python reference (`pose.py`, `measure.py`,
+  `ratios.py`, `reference.py`, `scoring.py`, `analyze.py`), `web.py` (site
+  export) and `server.py` (local server and API).
